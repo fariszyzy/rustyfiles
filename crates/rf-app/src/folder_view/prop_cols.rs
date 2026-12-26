@@ -226,6 +226,49 @@ impl Drop for PropState {
     }
 }
 
+/// Cancels a pending property-column drag save and clears drag/live width state touched by it.
+fn reset_prop_col_drag_state(
+    props: &mut PropState,
+    col_drag: &mut Option<(usize, f32, f32)>,
+    name_live: &mut Option<f32>,
+    col_save_gen: &mut u64,
+) {
+    props.cancel_col_save();
+    *col_drag = None;
+    *name_live = None;
+    *col_save_gen = col_save_gen.wrapping_add(1);
+}
+
+#[cfg(test)]
+mod prop_reset_tests {
+    use super::{PropState, reset_prop_col_drag_state};
+    use rf_core::Location;
+    use std::path::PathBuf;
+
+    #[test]
+    fn property_divider_reset_invalidates_pending_save_and_clears_drag_state() {
+        let mut props = PropState::default();
+        props.drag = Some((1, 200.0, 140));
+        props.live = Some(vec![120, 260]);
+        props.save_gen = 5;
+        let mut col_drag = Some((1, 200.0, 140.0));
+        let mut name_live = Some(210.0);
+        let mut col_save_gen = 9;
+        let loc = Location::Path(PathBuf::from(r"C:\folder-a"));
+
+        reset_prop_col_drag_state(&mut props, &mut col_drag, &mut name_live, &mut col_save_gen);
+
+        assert_eq!(props.drag, None);
+        assert_eq!(props.live, None);
+        assert_eq!(props.save_gen, 6);
+        assert_eq!(col_drag, None);
+        assert_eq!(name_live, None);
+        assert_eq!(col_save_gen, 10);
+        assert!(!crate::folder_view::col_save_still_valid(5, props.save_gen, &loc, &loc));
+        assert!(!crate::folder_view::col_save_still_valid(9, col_save_gen, &loc, &loc));
+    }
+}
+
 impl PropState {
     /// A sort by a property is the one in force (the fixed columns show no arrow then).
     pub(super) fn sort_active(&self) -> bool {
@@ -238,6 +281,12 @@ impl PropState {
 
     pub(super) fn stored_group(&self) -> Option<String> {
         self.group.as_ref().map(|g| g.name.to_string())
+    }
+
+    pub(super) fn cancel_col_save(&mut self) {
+        self.save_gen = self.save_gen.wrapping_add(1);
+        self.drag = None;
+        self.live = None;
     }
 }
 
@@ -382,12 +431,17 @@ impl FolderView {
         out
     }
 
+    /// Resets in-flight drag and pending save state when a property column divider is reset.
+    fn props_reset_col_state(&mut self) {
+        reset_prop_col_drag_state(&mut self.props, &mut self.col_drag, &mut self.name_live, &mut self.col_save_gen);
+    }
+
     /// A press on the edge of a property column: a drag from here sizes it, a double click gives it its usual width back.
     fn prop_edge_pressed(&mut self, ix: usize, ev: &MouseDownEvent, cx: &mut Context<Self>) {
         cx.stop_propagation();
         if ev.click_count >= 2 {
-            // a double click gives the column its usual width back
-            self.props.drag = None;
+            // a double click gives the column its usual width back and cancels any delayed drag save
+            self.props_reset_col_state();
             self.update_cols(cx, move |cols| {
                 let mut c = ChosenColumns::from_setting(&cols.properties);
                 c.set_width(ix, pc::DEFAULT_WIDTH);
@@ -422,13 +476,18 @@ impl FolderView {
         widths[ix] = w as u16;
         let past = (w - sw - spare0).max(0.);
         self.name_live = Some((name0 - past).max(180.).min(name0).round());
+        if !cx.global::<crate::settings::Settings>().name_column_fills && past > 0. {
+            self.manual_name_override = true;
+            self.manual_override_location = Some(self.location().clone());
+        }
         self.props.live = Some(widths);
-        self.props.save_gen += 1;
+        self.props.save_gen = self.props.save_gen.wrapping_add(1);
         let generation = self.props.save_gen;
+        let origin_location = self.location().clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             let _ = this.update(cx, |v, cx| {
-                if v.props.save_gen != generation {
+                if !super::col_save_still_valid(generation, v.props.save_gen, &origin_location, v.location()) {
                     return;
                 }
                 // (the drag stays: the button may still be held after a pause, issue 5994)
@@ -948,6 +1007,7 @@ impl FolderView {
 
     /// A different folder is being opened: nothing of the old one goes on.
     pub(super) fn props_reset(&mut self) {
+        self.props.cancel_col_save();
         for j in [self.props.sort_job.take(), self.props.group_job.take()].into_iter().flatten() {
             j.cancel.store(true, Ordering::Relaxed);
         }
@@ -1540,5 +1600,24 @@ mod tests {
         assert_eq!(GroupBy::Property.index(), 0, "older readers see no grouping");
         assert!(GroupBy::ALL.iter().all(|(g, _)| *g != GroupBy::Property));
         assert!(GroupBy::Property.needs_extra());
+    }
+
+    #[test]
+    fn cancelling_property_column_save_clears_drag_live_widths_and_invalidates_timer() {
+        let mut st = PropState::default();
+        st.drag = Some((0, 100.0, 130));
+        st.live = Some(vec![180, 140]);
+        st.save_gen = 7;
+
+        let loc_a = rf_core::Location::Path(PathBuf::from(r"C:\folder-a"));
+        let loc_b = rf_core::Location::Path(PathBuf::from(r"C:\folder-b"));
+        assert!(crate::folder_view::col_save_still_valid(7, st.save_gen, &loc_a, &loc_a));
+
+        st.cancel_col_save();
+        assert_eq!(st.drag, None);
+        assert_eq!(st.live, None);
+        assert_eq!(st.save_gen, 8);
+        assert!(!crate::folder_view::col_save_still_valid(7, st.save_gen, &loc_a, &loc_a));
+        assert!(!crate::folder_view::col_save_still_valid(7, 7, &loc_a, &loc_b));
     }
 }

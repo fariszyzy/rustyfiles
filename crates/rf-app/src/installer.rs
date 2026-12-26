@@ -63,8 +63,19 @@ pub fn applies_update_at_start(first_arg: Option<&str>, packaged: bool, pending:
     }
 }
 
+/// True on this custom fork branch: official Velopack updates must never overwrite this custom
+/// build regardless of install directory or saved `auto_update` setting.
+pub const CUSTOM_BUILD: bool = true;
+
+fn custom_unmanaged() -> bool {
+    CUSTOM_BUILD && !rf_win::package::is_packaged() && std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_none()
+}
+
 /// First thing in `main`: Velopack's install / update / uninstall hooks run here and exit.
 pub fn startup() {
+    if CUSTOM_BUILD {
+        return;
+    }
     let first = std::env::args().nth(1);
     // one value only: the settings are loaded properly later, with their side effects (a full parse here also delayed every forwarded launch)
     let dismissed = crate::settings::Settings::dismissed_update_only();
@@ -250,6 +261,26 @@ pub fn state() -> State {
     STATE.lock().unwrap().clone().unwrap_or(State::Idle)
 }
 
+/// For a non-packaged copy without `RUSTYFILES_FAKE_UPDATE`, checks whether Velopack is absent
+/// (or disabled on this custom build) and records [`State::NotInstalled`] when so. Blocking: call off the UI thread.
+pub fn resolve_custom_unmanaged() -> bool {
+    if rf_win::package::is_packaged() || std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
+        return false;
+    }
+    if CUSTOM_BUILD {
+        set(State::NotInstalled);
+        return true;
+    }
+    if matches!(state(), State::NotInstalled) {
+        return true;
+    }
+    if manager().is_none() {
+        set(State::NotInstalled);
+        return true;
+    }
+    false
+}
+
 fn set(s: State) {
     if matches!(s, State::Ready(_)) && !matches!(state(), State::Ready(_)) {
         *READY_SINCE.lock().unwrap() = Some(std::time::Instant::now());
@@ -371,6 +402,9 @@ pub fn is_beta(version: &str) -> bool {
 }
 
 fn manager() -> Option<UpdateManager> {
+    if CUSTOM_BUILD {
+        return None;
+    }
     // a beta or nightly copy follows at least its own channel (`UpdateChannel::effective`); pre-releases are asked for
     // whenever the channel is not Stable, and the feed is then narrowed to the channel's own releases
     let channel = update_channel().effective(env!("CARGO_PKG_VERSION"));
@@ -543,6 +577,10 @@ fn check_with(download: bool, quiet: bool) {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_check(download);
     }
+    if custom_unmanaged() {
+        set(State::NotInstalled);
+        return;
+    }
     // the Store edition is the Store's to update (its policy: no updates of its own): asked whether the Store has one
     if rf_win::package::is_packaged() {
         if !quiet {
@@ -639,6 +677,10 @@ pub fn download_available() {
     if std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
         return fake_download();
     }
+    if custom_unmanaged() {
+        set(State::NotInstalled);
+        return;
+    }
     let kept = AVAILABLE.lock().unwrap_or_else(|p| p.into_inner()).take();
     match (kept, manager()) {
         (Some(info), Some(um)) => fetch(&um, info),
@@ -688,11 +730,28 @@ fn fetch(um: &UpdateManager, info: UpdateInfo) {
 pub fn spawn_checks(cx: &mut gpui::App, changed: impl Fn(&mut gpui::App) + 'static) {
     // test copies don't look for updates, unless they fake one (RUSTYFILES_FAKE_UPDATE)
     let fake = std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some();
+    if custom_unmanaged() {
+        set(State::NotInstalled);
+        changed(cx);
+        return;
+    }
     // the Store edition: the Store updates it, the checks below ask the Store (asked first, so that a test copy of the package says
     // so too)
     if rf_win::package::is_packaged() && !fake {
         log::info!("store edition: package {}", rf_win::package::full_name().unwrap_or_default());
         set(State::Store);
+    }
+    let changed = std::rc::Rc::new(changed);
+    if !rf_win::package::is_packaged() && !fake {
+        let changed_probe = std::rc::Rc::clone(&changed);
+        cx.spawn(async move |cx| {
+            let not_installed = cx.background_executor().spawn(async { manager().is_none() }).await;
+            if not_installed && STATE.lock().unwrap().is_none() {
+                set(State::NotInstalled);
+                cx.update(|cx| changed_probe(cx));
+            }
+        })
+        .detach();
     }
     if std::env::var_os("RUSTYFILES_CONFIG_DIR").is_some() && !fake {
         return;
@@ -736,6 +795,10 @@ pub async fn redraw_while_busy(cx: &mut gpui::AsyncApp) {
 /// the window came back without the folders that were open (issue 3684). Deferred, so that the window whose button was pressed is
 /// not asked for its session while it handles the click.
 pub fn restart_to_update_saving(cx: &mut gpui::App) {
+    if custom_unmanaged() {
+        set(State::NotInstalled);
+        return;
+    }
     cx.defer(|cx| {
         crate::workspace::save_all_sessions(cx);
         // (the session is one window's tabs; this is all of them, issue 5132)
@@ -751,6 +814,10 @@ pub fn restart_to_update_saving(cx: &mut gpui::App) {
 /// Restarts into the downloaded update. DirectLook is asked to quit first (its exe is replaced). From the interface, call
 /// [`restart_to_update_saving`].
 pub fn restart_to_update() {
+    if custom_unmanaged() {
+        set(State::NotInstalled);
+        return;
+    }
     // (inside a package the new version would land in the package's private folder: see `applies_update_at_start`)
     if let Some(package) = rf_win::package::full_name() {
         log::warn!("update: not applied, this process runs inside the package {package}");
@@ -1355,5 +1422,39 @@ mod waiting_tests {
             "1.4.0-nightly.20261218.f123",
             "1.4.0-nightly.20261218.e999"
         ));
+    }
+
+    #[test]
+    fn custom_build_without_velopack_never_runs_official_updates() {
+        if rf_win::package::is_packaged() || std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
+            return;
+        }
+        assert!(super::manager().is_none());
+        super::check(true);
+        assert_eq!(super::state(), super::State::NotInstalled);
+    }
+
+    #[test]
+    fn resolve_custom_unmanaged_marks_not_installed_immediately() {
+        if rf_win::package::is_packaged() || std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
+            return;
+        }
+        assert!(super::CUSTOM_BUILD);
+        assert!(super::resolve_custom_unmanaged());
+        assert_eq!(super::state(), super::State::NotInstalled);
+    }
+
+    #[test]
+    fn custom_build_download_and_check_stay_not_installed() {
+        if rf_win::package::is_packaged() || std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_some() {
+            return;
+        }
+        super::set(super::State::Idle);
+        assert!(super::manager().is_none());
+        super::check(true);
+        assert_eq!(super::state(), super::State::NotInstalled);
+        super::set(super::State::Idle);
+        super::download_available();
+        assert_eq!(super::state(), super::State::NotInstalled);
     }
 }

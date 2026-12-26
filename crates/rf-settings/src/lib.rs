@@ -1073,6 +1073,9 @@ pub struct ColumnPrefs {
     /// Settings until the folder makes that choice itself (issue 4053).
     #[serde(skip_serializing_if = "is_false")]
     pub chosen_in_folder: bool,
+    /// Details view automatically sizes columns to fit their contents when opening a folder; manual dragging still works for the visit.
+    #[serde(skip_serializing_if = "is_true")]
+    pub auto_fit: bool,
 }
 
 pub fn is_hundred(v: &u16) -> bool {
@@ -1127,6 +1130,7 @@ impl Default for ColumnPrefs {
             name_width: 0,
             location_width: 0,
             chosen_in_folder: false,
+            auto_fit: true,
         }
     }
 }
@@ -2989,7 +2993,7 @@ impl Default for Settings {
             show_perf_info: false,
             notify_long_ops: true,
             sound_long_ops: false,
-            auto_update: true,
+            auto_update: false,
             beta_updates: UpdateChannel::Stable,
             dismissed_update: None,
             show_whats_new: true,
@@ -4539,5 +4543,42 @@ mod parse_lenient_nested_tests {
     #[test]
     fn a_toml_syntax_error_is_still_an_error() {
         assert!(Settings::parse_lenient("[columns\nmodified = false\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod column_auto_fit_tests {
+    use super::{ColumnPrefs, Settings};
+
+    #[test]
+    fn auto_fit_defaults_to_true() {
+        assert!(ColumnPrefs::default().auto_fit);
+        assert!(Settings::default().columns.auto_fit);
+    }
+
+    #[test]
+    fn columns_without_auto_fit_in_toml_default_to_true() {
+        let s = Settings::parse_lenient("[columns]\nmodified = false\n").unwrap();
+        assert!(!s.columns.modified);
+        assert!(s.columns.auto_fit);
+    }
+
+    #[test]
+    fn auto_fit_false_round_trips() {
+        let s = Settings::parse_lenient("[columns]\nauto_fit = false\n").unwrap();
+        assert!(!s.columns.auto_fit);
+        let saved = toml::to_string_pretty(&s).unwrap();
+        assert!(saved.contains("auto_fit = false"), "{saved}");
+        assert!(!Settings::parse_lenient(&saved).unwrap().columns.auto_fit);
+    }
+}
+
+#[cfg(test)]
+mod custom_update_default_tests {
+    use super::Settings;
+
+    #[test]
+    fn auto_update_defaults_to_false() {
+        assert!(!Settings::default().auto_update);
     }
 }

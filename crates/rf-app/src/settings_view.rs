@@ -6367,6 +6367,13 @@ fn layout(p: &Palette, s: &Settings, cx: &mut App) -> Vec<AnyElement> {
         Some(t!("Diğer sütunlar sağ kenarda durur; pencere genişleyince adlara daha çok yer kalır, daralınca önce Ad sütunu daralır.")),
         sw("name-fills", p, s.name_column_fills, |s, v| s.name_column_fills = v),
     ));
+    v.push(card(
+        p,
+        L::Columns3,
+        t!("Sütunları kendiliğinden içeriğe sığdır"),
+        Some(t!("Ayrıntılar görünümünde bir klasör açıldığında sütunları içeriğine göre ayarlar; elle sürükleme yine çalışır.")),
+        sw("auto-fit-cols", p, s.columns.auto_fit, |s, v| s.columns.auto_fit = v),
+    ));
     v
 }
 
@@ -9337,11 +9344,96 @@ pub(crate) fn update_channels() -> Vec<(crate::settings::UpdateChannel, String)>
     ]
 }
 
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CustomUpdateStatus {
+    Launched,
+    Failed(String),
+}
+
+#[cfg(windows)]
+static CUSTOM_UPDATE_STATUS: std::sync::Mutex<Option<CustomUpdateStatus>> = std::sync::Mutex::new(None);
+
+#[cfg(windows)]
+fn custom_update_status() -> Option<CustomUpdateStatus> {
+    CUSTOM_UPDATE_STATUS.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+#[cfg(windows)]
+fn set_custom_update_status(status: CustomUpdateStatus) {
+    *CUSTOM_UPDATE_STATUS.lock().unwrap_or_else(|p| p.into_inner()) = Some(status);
+}
+
+#[cfg(windows)]
+fn resolve_custom_update_script_path(override_val: Option<&std::ffi::OsStr>) -> Option<std::path::PathBuf> {
+    if let Some(custom) = override_val {
+        let s = custom.to_string_lossy();
+        if !s.trim().is_empty() {
+            return Some(std::path::PathBuf::from(custom));
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent()?.parent()?;
+    Some(root.join("scripts").join("update-custom.ps1"))
+}
+
+#[cfg(windows)]
+fn custom_update_script_path() -> Option<std::path::PathBuf> {
+    resolve_custom_update_script_path(std::env::var_os("RUSTYFILES_UPDATE_SCRIPT").as_deref())
+}
+
+#[cfg(windows)]
+fn launch_custom_update_script(path: &std::path::Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("Update script not found: {}", path.display()));
+    }
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(path)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to start updater: {e}"))
+}
+
+#[cfg(windows)]
+fn launch_custom_update_status(path: Option<std::path::PathBuf>) -> CustomUpdateStatus {
+    match path {
+        Some(p) => match launch_custom_update_script(&p) {
+            Ok(()) => CustomUpdateStatus::Launched,
+            Err(e) => CustomUpdateStatus::Failed(e),
+        },
+        None => CustomUpdateStatus::Failed("Update script path could not be resolved.".to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn run_custom_update_now(cx: &mut App) {
+    let path = custom_update_script_path();
+    cx.spawn(async move |cx| {
+        let status = cx
+            .background_executor()
+            .spawn(async move { launch_custom_update_status(path) })
+            .await;
+        set_custom_update_status(status);
+        cx.update(|cx| cx.refresh_windows());
+    })
+    .detach();
+}
+
 /// Update status and the button that fits it (Settings → About).
 fn update_card(p: &Palette, s: &Settings) -> AnyElement {
     use crate::installer::State;
     let state = crate::installer::state();
     let text = match &state {
+        #[cfg(windows)]
+        State::NotInstalled => match custom_update_status() {
+            Some(CustomUpdateStatus::Launched) => t!("Güncelleme penceresi açıldı. Adımları orada takip edin.").to_string(),
+            Some(CustomUpdateStatus::Failed(err)) => format!("{} {err}", t!("Güncelleme başlatılamadı:")),
+            None => t!("Bu özel yapı kendi fork ve upstream depolarınızdan güncellenir.").to_string(),
+        },
+        #[cfg(not(windows))]
         State::NotInstalled => t!("Bu kopya kurulum programıyla kurulmadı: güncellemeleri GitHub'dan indirin.").to_string(),
         State::Store => t!("Güncellemeleri Microsoft Store getirir.").to_string(),
         State::StoreUpdate => t!("Microsoft Store'da yeni sürüm var.").to_string(),
@@ -9356,6 +9448,12 @@ fn update_card(p: &Palette, s: &Settings) -> AnyElement {
         State::Failed(e) => format!("{} {e}", t!("Denetlenemedi:")),
     };
     let control = match state {
+        #[cfg(windows)]
+        State::NotInstalled => button("upd-check", p, t!("Güncellemeleri denetle"), |window, cx| {
+            check_updates_now(cx);
+            window.refresh();
+        }),
+        #[cfg(not(windows))]
         State::NotInstalled => button("upd-web", p, t!("Sürümler sayfası"), |_, _| open_url(RELEASES_URL)),
         // (the app's own page in the Store, Store ID 9N240DPGLG00: its updates are offered there)
         State::Store => h_flex()
@@ -9467,16 +9565,56 @@ fn glow(c: Hsla, alpha: f32) -> Div {
 pub(crate) const STORE_PAGE: &str = "ms-windows-store://pdp/?ProductId=9N240DPGLG00";
 
 pub(crate) fn check_updates_now(cx: &mut App) {
-    // (the beta switch as it is now: the check itself runs off this thread)
-    crate::installer::set_update_channel(cx.global::<Settings>().beta_updates);
-    let download = cx.global::<Settings>().auto_update;
-    cx.spawn(async move |cx| {
-        let run = cx.background_executor().spawn(async move { crate::installer::check(download) });
-        crate::installer::redraw_while_busy(cx).await;
-        run.await;
-        cx.update(|cx| cx.refresh_windows());
-    })
-    .detach();
+    #[cfg(windows)]
+    {
+        let cur = crate::installer::state();
+        if matches!(cur, crate::installer::State::NotInstalled) {
+            run_custom_update_now(cx);
+            return;
+        }
+        // (the beta switch as it is now: the check itself runs off this thread)
+        crate::installer::set_update_channel(cx.global::<Settings>().beta_updates);
+        let download = cx.global::<Settings>().auto_update;
+        let check_unmanaged = matches!(cur, crate::installer::State::Idle)
+            && !rf_win::package::is_packaged()
+            && std::env::var_os("RUSTYFILES_FAKE_UPDATE").is_none();
+        cx.spawn(async move |cx| {
+            if check_unmanaged {
+                let unmanaged = cx
+                    .background_executor()
+                    .spawn(async { crate::installer::resolve_custom_unmanaged() })
+                    .await;
+                if unmanaged {
+                    let path = custom_update_script_path();
+                    let status = cx
+                        .background_executor()
+                        .spawn(async move { launch_custom_update_status(path) })
+                        .await;
+                    set_custom_update_status(status);
+                    cx.update(|cx| cx.refresh_windows());
+                    return;
+                }
+            }
+            let run = cx.background_executor().spawn(async move { crate::installer::check(download) });
+            crate::installer::redraw_while_busy(cx).await;
+            run.await;
+            cx.update(|cx| cx.refresh_windows());
+        })
+        .detach();
+    }
+    #[cfg(not(windows))]
+    {
+        // (the beta switch as it is now: the check itself runs off this thread)
+        crate::installer::set_update_channel(cx.global::<Settings>().beta_updates);
+        let download = cx.global::<Settings>().auto_update;
+        cx.spawn(async move |cx| {
+            let run = cx.background_executor().spawn(async move { crate::installer::check(download) });
+            crate::installer::redraw_while_busy(cx).await;
+            run.await;
+            cx.update(|cx| cx.refresh_windows());
+        })
+        .detach();
+    }
 }
 
 /// The card's Download button: the update the check found is downloaded now, off the UI thread.
@@ -11438,5 +11576,30 @@ mod no_value_hides_tests {
         for part in parts_of(fn_body(VIEW, "general"), "TwinPane") {
             assert_eq!(value_hidden_rows(part), Vec::<String>::new());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn custom_update_script_path_resolves_default_and_override() {
+        let default_path = super::resolve_custom_update_script_path(None).expect("default script path");
+        assert!(default_path.ends_with(std::path::Path::new("scripts").join("update-custom.ps1")), "{default_path:?}");
+        assert!(default_path.is_file(), "expected script to exist at {default_path:?}");
+
+        let blank_override = super::resolve_custom_update_script_path(Some(std::ffi::OsStr::new("   "))).expect("fallback path");
+        assert_eq!(blank_override, default_path);
+
+        let override_path = std::ffi::OsStr::new(r"C:\custom\update-custom.ps1");
+        assert_eq!(
+            super::resolve_custom_update_script_path(Some(override_path)),
+            Some(std::path::PathBuf::from(override_path))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launch_custom_update_script_rejects_missing_file() {
+        let missing = std::env::temp_dir().join(format!("rf-missing-update-{}.ps1", std::process::id()));
+        let err = super::launch_custom_update_script(&missing).expect_err("missing script must fail");
+        assert!(err.contains("not found"), "{err}");
     }
 }

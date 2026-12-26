@@ -1119,6 +1119,33 @@ fn location_width_now(live: Option<f32>, stored: u16, automatic: f32) -> f32 {
     live.or_else(|| (stored > 0).then(|| f32::from(stored))).unwrap_or(automatic)
 }
 
+/// Resolves the Location column's width in search view.
+/// Precedence: live drag > auto-fit (unless manually overridden) > stored width > automatic share. Pure.
+fn resolve_location_width(live: Option<f32>, auto_fit: bool, manual_override: bool, auto_loc: Option<f32>, stored: u16, automatic: f32) -> f32 {
+    if let Some(w) = live {
+        return w;
+    }
+    if auto_fit && !manual_override {
+        if let Some(w) = auto_loc {
+            return w;
+        }
+    }
+    location_width_now(None, stored, automatic)
+}
+
+/// Fits the Name column to `widest` plus icon, gap, padding, optional checkbox and a little air, clamped to the pane. Pure.
+fn name_fit_width(widest: f32, icon_side: f32, checkbox: bool, content_width: f32, gutter: f32) -> f32 {
+    let cb = if checkbox { 24. } else { 0. };
+    // the icon + gap 8 + the cell's padding 16, and a little air
+    let want = (widest + icon_side + 8. + 16. + cb + 12.).round();
+    let most = content_width - 20. - gutter - 60.;
+    if content_width > 0. {
+        want.clamp(120., most.max(120.))
+    } else {
+        want.max(120.)
+    }
+}
+
 /// The Location column's fitted width: the widest folder path shown plus the cell padding and a little air, kept inside the range
 /// its divider can be dragged to (issue 3738). Pure.
 fn location_fit_width(widest: f32) -> u16 {
@@ -2172,6 +2199,13 @@ pub struct FolderView {
     /// What the automatic columns measure in this listing, and what that measurement was made for (`auto_cols.rs`).
     auto_cols: auto_cols::AutoCols,
     auto_key: Option<auto_cols::Key>,
+    /// Last observed `columns.auto_fit` value so `false -> true` resets overrides across all tabs/views.
+    last_auto_fit: bool,
+    /// Per-visit manual drag overrides while `columns.auto_fit` is on, cleared on navigation or fit/reset.
+    manual_name_override: bool,
+    manual_location_override: bool,
+    manual_cols_override: u16,
+    manual_override_location: Option<Location>,
     pub(crate) grid_style: GridStyle,
     content_width: Pixels,
     /// The list's height at its last paint (the convert ring is kept inside it, `convert_ring::fit_center`).
@@ -2753,6 +2787,10 @@ impl FolderView {
                 this.folder_mixing_changed(cx);
             }
             this.follow_settings_columns(cx);
+            let auto_fit_now = cx.global::<crate::settings::Settings>().columns.auto_fit;
+            if this.sync_auto_fit_setting(auto_fit_now) {
+                cx.notify();
+            }
             let s = cx.global::<crate::settings::Settings>();
             let (hidden, system, dot, names) = (s.show_hidden, s.show_system_files, !s.show_dot_files, crate::settings::hide_names(s));
             if (this.filter.show_hidden, this.filter.show_system, this.filter.dot_hidden) != (hidden, system, dot) || this.filter.hide_names != names {
@@ -2831,6 +2869,11 @@ impl FolderView {
             col_save_gen: 0,
             auto_cols: Default::default(),
             auto_key: None,
+            last_auto_fit: prefs.columns.auto_fit,
+            manual_name_override: false,
+            manual_location_override: false,
+            manual_cols_override: 0,
+            manual_override_location: None,
             grid_style: GridStyle::Tiles,
             // the width last measured: a new tab drawn first at a made-up width laid Home's tiles out in other columns for one frame,
             // and they jumped to their size on the next (issue 607)
@@ -4640,6 +4683,8 @@ impl FolderView {
         self._load_task = None;
         // a soft reload (watcher) keeps sizes and running walks; a real load starts over
         if !soft {
+            self.clear_manual_col_overrides();
+            self.cancel_pending_col_saves();
             self.hover_detail_target = None;
             self.hover_detail_serial += 1;
             self.props_reset();
@@ -10029,7 +10074,9 @@ impl FolderView {
         if self.is_search() {
             // location shares the free width with the name instead of squeezing it, until the user drags its divider (issue 2417)
             let free = f32::from(self.content_width) - 150. - 100. - 40. - self.gutter();
-            px(location_width_now(self.location_live, self.col_prefs(cx).location_width, (free * 0.45).clamp(160., 460.)))
+            let auto_fit = cx.global::<crate::settings::Settings>().columns.auto_fit;
+            let (_, manual_loc, _) = self.manual_overrides_here();
+            px(resolve_location_width(self.location_live, auto_fit, manual_loc, self.auto_cols.location, self.col_prefs(cx).location_width, (free * 0.45).clamp(160., 460.)))
         } else {
             px(self.col_widths(cx)[2])
         }
@@ -11086,6 +11133,58 @@ impl FolderView {
 
     // ---------- rendering ----------
 
+    fn manual_overrides_here(&self) -> (bool, bool, u16) {
+        if self.manual_override_location.as_ref() == Some(self.location()) {
+            (self.manual_name_override, self.manual_location_override, self.manual_cols_override)
+        } else {
+            (false, false, 0)
+        }
+    }
+
+    fn clear_manual_col_overrides(&mut self) {
+        clear_manual_col_override_fields(
+            &mut self.manual_name_override,
+            &mut self.manual_location_override,
+            &mut self.manual_cols_override,
+            &mut self.manual_override_location,
+        );
+    }
+
+    /// Cancels in-flight column resize drags and delayed 400 ms saves so a width from one
+    /// folder cannot bleed into or overwrite another folder's preferences after navigation or reset.
+    fn cancel_pending_col_saves(&mut self) {
+        cancel_pending_col_save_fields(
+            &mut self.col_save_gen,
+            &mut self.col_drag,
+            &mut self.name_live,
+            &mut self.location_live,
+            &mut self.col_live,
+            &mut self.col_dragged,
+            &mut self.props,
+        );
+    }
+
+    /// Tracks `columns.auto_fit` transitions for every tab/view; returns `true` on `false -> true`
+    /// after clearing manual overrides, pending column/property saves, and the auto-column cache key.
+    fn sync_auto_fit_setting(&mut self, now_auto_fit: bool) -> bool {
+        sync_auto_fit_transition(
+            &mut self.last_auto_fit,
+            now_auto_fit,
+            &mut self.manual_name_override,
+            &mut self.manual_location_override,
+            &mut self.manual_cols_override,
+            &mut self.manual_override_location,
+            &mut self.col_save_gen,
+            &mut self.col_drag,
+            &mut self.name_live,
+            &mut self.location_live,
+            &mut self.col_live,
+            &mut self.col_dragged,
+            &mut self.props,
+            &mut self.auto_key,
+        )
+    }
+
     /// Column widths (modified, created, type, size, tags, git, sync): the live drag, else Settings, with every column nobody has
     /// dragged at the width its content measures (`auto_cols.rs`).
     /// …then the commit columns at 7..11, the modified age at 11 and the duration at 12.
@@ -11093,15 +11192,30 @@ impl FolderView {
         self.col_live.unwrap_or_else(|| {
             let c = self.col_prefs(cx);
             let (a, b, g) = (c.widths, c.extra_widths, c.git_widths);
-            self.auto_cols
-                .apply([a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3], c.modified_age_width, c.duration_width].map(f32::from))
+            let auto_fit = cx.global::<crate::settings::Settings>().columns.auto_fit;
+            let (_, _, manual_cols) = self.manual_overrides_here();
+            self.auto_cols.apply_with_mode(
+                [a[0], a[1], a[2], a[3], b[0], b[1], b[2], g[0], g[1], g[2], g[3], c.modified_age_width, c.duration_width].map(f32::from),
+                auto_fit,
+                manual_cols,
+            )
         })
     }
 
     /// The Name column is about a third of the list by default in the Explorer look; otherwise the other columns leave the spare room.
     fn name_fixed(&self, cx: &App) -> Option<f32> {
         let s = cx.global::<crate::settings::Settings>();
-        let w = name_own_width(self.name_live, s.name_column_fills, self.col_prefs(cx).name_width, s.windows_file_explorer_theme, f32::from(self.content_width))?;
+        let (manual_name, _, _) = self.manual_overrides_here();
+        let w = resolve_name_width(
+            self.name_live,
+            s.name_column_fills,
+            s.columns.auto_fit,
+            manual_name,
+            self.auto_cols.name,
+            self.col_prefs(cx).name_width,
+            s.windows_file_explorer_theme,
+            f32::from(self.content_width),
+        )?;
         // A width saved in a wider pane is capped to this one, as the drag and the fit cap it.
         let most = f32::from(self.content_width) - 20. - self.gutter() - 60.;
         Some(if self.content_width > px(0.) { w.min(most.max(120.)) } else { w })
@@ -11520,14 +11634,22 @@ impl FolderView {
                 if ix == NAME_COL {
                     let most = f32::from(this.content_width) - 20. - this.gutter() - 60.;
                     this.name_live = Some((sw + dx).clamp(120., most.max(120.)).round());
+                    this.manual_name_override = true;
+                    this.manual_override_location = Some(this.location().clone());
                 } else if ix == LOCATION_COL {
                     this.location_live = Some((sw + dx).clamp(70., 1000.).round());
                     this.col_dragged |= 1 << ix;
+                    this.manual_location_override = true;
+                    this.manual_override_location = Some(this.location().clone());
                 } else {
                     let mut w = this.col_widths(cx);
                     w[ix] = (sw + dx).clamp(70., 1000.).round();
                     this.col_live = Some(w);
                     this.col_dragged |= 1 << ix;
+                    if ix < 16 {
+                        this.manual_cols_override |= 1 << ix;
+                        this.manual_override_location = Some(this.location().clone());
+                    }
                 }
                 this.schedule_col_save(cx);
                 cx.notify();
@@ -11707,14 +11829,7 @@ impl FolderView {
         }
     }
 
-    /// A double click on the Name column's right edge: as wide as the longest name shown (its icon and padding included), within the
-    /// room there is; the other columns keep their widths.
-    fn fit_name_col(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.col_drag = None;
-        // (it has no width of its own then: "Size all columns to fit" sizes the others)
-        if cx.global::<crate::settings::Settings>().name_column_fills {
-            return;
-        }
+    fn measure_name_col(&self, window: &Window, cx: &App) -> f32 {
         let style = window.text_style();
         let size = style.font_size.to_pixels(window.rem_size());
         // (the longest names by their letters: measuring every one of 100 000 would hold the frame)
@@ -11725,22 +11840,16 @@ impl FolderView {
             .take(400)
             .map(|n| f32::from(window.text_system().layout_line(*n, size, &[style.to_run(n.len())], None).width))
             .fold(0., f32::max);
-        let checkbox = if cx.global::<crate::settings::Settings>().show_checkboxes { 24. } else { 0. };
-        // the icon + gap 8 + the cell's padding 16, and a little air
-        let want = (widest + f32::from(icons::row_icon_side(self.row_h())) + 8. + 16. + checkbox + 12.).round();
-        let most = f32::from(self.content_width) - 20. - self.gutter() - 60.;
-        let w = want.clamp(120., most.max(120.));
-        self.name_live = None;
-        self.update_cols(cx, |c| c.name_width = w as u16);
-        cx.notify();
+        name_fit_width(
+            widest,
+            f32::from(icons::row_icon_side(self.row_h())),
+            cx.global::<crate::settings::Settings>().show_checkboxes,
+            f32::from(self.content_width),
+            self.gutter(),
+        )
     }
 
-    /// The Location column fitted to the folder paths shown (issue 3738): resetting it to the automatic share of the free width
-    /// never fitted its content, because that share is not measured from the paths and the column is not in the measured set the
-    /// other columns use (`auto_cols.rs`).
-    fn fit_location_col(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.col_drag = None;
-        self.location_live = None;
+    fn measure_location_col(&self, window: &Window) -> u16 {
         let style = window.text_style();
         let size = style.font_size.to_pixels(window.rem_size());
         // (the longest paths by their letters: measuring every one of 100 000 would hold the frame, as in `fit_name_col`)
@@ -11755,7 +11864,35 @@ impl FolderView {
             .take(400)
             .map(|n| f32::from(window.text_system().layout_line(n.as_str(), size, &[style.to_run(n.len())], None).width))
             .fold(0., f32::max);
-        self.update_cols(cx, |c| c.location_width = location_fit_width(widest));
+        location_fit_width(widest)
+    }
+
+    /// A double click on the Name column's right edge: as wide as the longest name shown (its icon and padding included), within the
+    /// room there is; the other columns keep their widths.
+    fn fit_name_col(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.col_drag = None;
+        self.manual_name_override = false;
+        self.auto_key = None;
+        // (it has no width of its own then: "Size all columns to fit" sizes the others)
+        if cx.global::<crate::settings::Settings>().name_column_fills {
+            return;
+        }
+        let w = self.measure_name_col(window, cx);
+        self.name_live = None;
+        self.update_cols(cx, |c| c.name_width = w as u16);
+        cx.notify();
+    }
+
+    /// The Location column fitted to the folder paths shown (issue 3738): resetting it to the automatic share of the free width
+    /// never fitted its content, because that share is not measured from the paths and the column is not in the measured set the
+    /// other columns use (`auto_cols.rs`).
+    fn fit_location_col(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.col_drag = None;
+        self.location_live = None;
+        self.manual_location_override = false;
+        self.auto_key = None;
+        let w = self.measure_location_col(window);
+        self.update_cols(cx, |c| c.location_width = w);
         cx.notify();
     }
 
@@ -11763,11 +11900,11 @@ impl FolderView {
     /// the longest name, the Location column to the longest folder path, the others to their stock width, which for most of them is
     /// "as wide as the content" (`auto_cols.rs`).
     fn fit_all_cols(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.col_live = None;
-        self.location_live = None;
-        self.col_dragged = 0;
-        self.col_save_gen += 1;
+        self.cancel_pending_col_saves();
+        self.clear_manual_col_overrides();
+        self.auto_key = None;
         let search = self.is_search();
+        let auto_fit = cx.global::<crate::settings::Settings>().columns.auto_fit;
         let d = crate::settings::ColumnPrefs::default();
         self.update_cols(cx, |c| {
             c.widths = d.widths;
@@ -11778,6 +11915,13 @@ impl FolderView {
             }
             c.modified_age_width = d.modified_age_width;
             c.duration_width = d.duration_width;
+            if auto_fit && !c.properties.is_empty() {
+                let mut props = rf_core::propcols::ChosenColumns::from_setting(&c.properties);
+                for i in 0..props.len() {
+                    props.set_width(i, rf_core::propcols::DEFAULT_WIDTH);
+                }
+                c.properties = props.to_setting();
+            }
         });
         self.fit_name_col(window, cx);
         if search {
@@ -11791,6 +11935,15 @@ impl FolderView {
         self.col_drag = None;
         self.col_live = None;
         self.col_dragged = 0;
+        if ix == NAME_COL {
+            self.manual_name_override = false;
+            self.name_live = None;
+        } else if ix == LOCATION_COL {
+            self.manual_location_override = false;
+        } else if ix < 16 {
+            self.manual_cols_override &= !(1 << ix);
+        }
+        self.auto_key = None;
         self.col_save_gen += 1;
         if ix == LOCATION_COL {
             if self.is_search() {
@@ -11819,12 +11972,13 @@ impl FolderView {
     /// rewrite settings.toml dozens of times a second). The drag itself goes on: the button may still be held after a pause, and
     /// the edge has to follow the pointer again (issue 5994).
     fn schedule_col_save(&mut self, cx: &mut Context<Self>) {
-        self.col_save_gen += 1;
+        self.col_save_gen = self.col_save_gen.wrapping_add(1);
         let generation = self.col_save_gen;
+        let origin_location = self.location().clone();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(std::time::Duration::from_millis(400)).await;
             let _ = this.update(cx, |v, cx| {
-                if v.col_save_gen != generation {
+                if !col_save_still_valid(generation, v.col_save_gen, &origin_location, v.location()) {
                     return;
                 }
                 // (a Name column that takes the spare room would take it during a pause, from under the held edge: it waits for the
@@ -15626,6 +15780,23 @@ fn name_own_width(live: Option<f32>, fills: bool, saved: u16, explorer: bool, co
     }
 }
 
+/// Resolves the Name column's own width (`None` means fill spare space).
+/// Precedence: live drag > `name_column_fills` > auto-fit (unless manually overridden) > saved/Explorer width. Pure.
+fn resolve_name_width(live: Option<f32>, fills: bool, auto_fit: bool, manual_override: bool, auto_name: Option<f32>, saved: u16, explorer: bool, content: f32) -> Option<f32> {
+    if let Some(w) = live {
+        return Some(w);
+    }
+    if fills {
+        return None;
+    }
+    if auto_fit && !manual_override {
+        if let Some(w) = auto_name {
+            return Some(w);
+        }
+    }
+    name_own_width(None, false, saved, explorer, content)
+}
+
 /// How wide the column of an item being renamed stands: its own width, or the typed name with what a cell adds to
 /// it, within the column limits every other column keeps (issue 4639).
 fn rename_column_width(base: f32, typed: f32, chrome: f32) -> f32 {
@@ -16866,6 +17037,30 @@ mod row_press_tests {
         for fills in [false, true] {
             assert_eq!(name_own_width(Some(250.), fills, 300, true, 1000.), Some(250.));
         }
+    }
+
+    #[test]
+    fn resolve_name_width_respects_precedence_and_name_fit_clamps_safely() {
+        use super::{name_fit_width, resolve_location_width, resolve_name_width};
+        // precedence: live > fills > auto-fit (unless manual override) > saved/explorer
+        assert_eq!(resolve_name_width(Some(250.), true, true, false, Some(320.), 180, true, 1000.), Some(250.));
+        assert_eq!(resolve_name_width(None, true, true, false, Some(320.), 180, true, 1000.), None);
+        assert_eq!(resolve_name_width(None, false, true, false, Some(320.), 180, true, 1000.), Some(320.));
+        assert_eq!(resolve_name_width(None, false, true, true, Some(320.), 180, true, 1000.), Some(180.));
+        assert_eq!(resolve_name_width(None, false, false, false, Some(320.), 180, true, 1000.), Some(180.));
+        assert_eq!(resolve_name_width(None, false, true, false, None, 0, false, 1000.), None);
+        // location precedence: live > auto-fit (unless manual override) > stored > automatic share
+        assert_eq!(resolve_location_width(Some(240.), true, false, Some(310.), 190, 200.), 240.);
+        assert_eq!(resolve_location_width(None, true, false, Some(310.), 190, 200.), 310.);
+        assert_eq!(resolve_location_width(None, true, true, Some(310.), 190, 200.), 190.);
+        assert_eq!(resolve_location_width(None, false, false, Some(310.), 190, 200.), 190.);
+        assert_eq!(resolve_location_width(None, false, false, None, 0, 200.), 200.);
+        // name_fit_width clamps empty, oversized, and pre-layout widths safely
+        assert_eq!(name_fit_width(0., 16., false, 900., 12.), 120.);
+        assert_eq!(name_fit_width(2000., 16., false, 900., 12.), 808.);
+        assert_eq!(name_fit_width(200., 16., true, 900., 12.), 276.);
+        assert_eq!(name_fit_width(0., 16., false, 0., 0.), 120.);
+        assert_eq!(name_fit_width(2000., 16., false, 100., 12.), 120.);
     }
 
     /// Issue 5929: a box that starts only inside the columns of the Details view.
@@ -19215,3 +19410,150 @@ mod selection_summary_cache_tests {
 #[cfg(test)]
 #[path = "folder_view/tests/group_cache_tests.rs"]
 mod group_cache_tests;
+
+/// Defense-in-depth check for delayed 400 ms column-width saves: a callback may write only if
+/// neither the save generation nor the open location has changed since the drag scheduled it.
+pub(super) fn col_save_still_valid(saved_gen: u64, current_gen: u64, origin: &Location, current: &Location) -> bool {
+    saved_gen == current_gen && origin == current
+}
+
+fn clear_manual_col_override_fields(
+    manual_name_override: &mut bool,
+    manual_location_override: &mut bool,
+    manual_cols_override: &mut u16,
+    manual_override_location: &mut Option<Location>,
+) {
+    *manual_name_override = false;
+    *manual_location_override = false;
+    *manual_cols_override = 0;
+    *manual_override_location = None;
+}
+
+fn cancel_pending_col_save_fields(
+    col_save_gen: &mut u64,
+    col_drag: &mut Option<(usize, f32, f32)>,
+    name_live: &mut Option<f32>,
+    location_live: &mut Option<f32>,
+    col_live: &mut Option<[f32; 13]>,
+    col_dragged: &mut u16,
+    props: &mut prop_cols::PropState,
+) {
+    *col_save_gen = col_save_gen.wrapping_add(1);
+    *col_drag = None;
+    *name_live = None;
+    *location_live = None;
+    *col_live = None;
+    *col_dragged = 0;
+    props.cancel_col_save();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_auto_fit_transition<K>(
+    last_auto_fit: &mut bool,
+    now_auto_fit: bool,
+    manual_name_override: &mut bool,
+    manual_location_override: &mut bool,
+    manual_cols_override: &mut u16,
+    manual_override_location: &mut Option<Location>,
+    col_save_gen: &mut u64,
+    col_drag: &mut Option<(usize, f32, f32)>,
+    name_live: &mut Option<f32>,
+    location_live: &mut Option<f32>,
+    col_live: &mut Option<[f32; 13]>,
+    col_dragged: &mut u16,
+    props: &mut prop_cols::PropState,
+    auto_key: &mut Option<K>,
+) -> bool {
+    let turned_on = !*last_auto_fit && now_auto_fit;
+    *last_auto_fit = now_auto_fit;
+    if turned_on {
+        clear_manual_col_override_fields(
+            manual_name_override,
+            manual_location_override,
+            manual_cols_override,
+            manual_override_location,
+        );
+        cancel_pending_col_save_fields(
+            col_save_gen,
+            col_drag,
+            name_live,
+            location_live,
+            col_live,
+            col_dragged,
+            props,
+        );
+        *auto_key = None;
+    }
+    turned_on
+}
+
+#[cfg(test)]
+mod col_save_guard_tests {
+    // (no `use super::*`: it brings gpui's own `test` attribute in and `#[test]` then recurses)
+    use super::{col_save_still_valid, prop_cols::PropState, sync_auto_fit_transition};
+    use rf_core::Location;
+    use std::path::PathBuf;
+
+    #[test]
+    fn delayed_col_save_rejects_bumped_generation_or_changed_location() {
+        let a = Location::Path(PathBuf::from(r"C:\folder-a"));
+        let b = Location::Path(PathBuf::from(r"C:\folder-b"));
+        assert!(col_save_still_valid(3, 3, &a, &a));
+        assert!(!col_save_still_valid(3, 4, &a, &a), "navigation or reset bumps save_gen");
+        assert!(!col_save_still_valid(3, 3, &a, &b), "mismatched location must never be written");
+        assert!(!col_save_still_valid(3, 4, &a, &b));
+    }
+
+    #[test]
+    fn auto_fit_transition_resets_only_on_false_to_true() {
+        let loc = Location::Path(PathBuf::from(r"C:\folder-a"));
+        let mut last_auto_fit = true;
+        let mut manual_name = true;
+        let mut manual_loc = true;
+        let mut manual_cols = 0b1010;
+        let mut manual_override_loc = Some(loc.clone());
+        let mut col_save_gen = 4;
+        let mut col_drag = Some((2, 100.0, 150.0));
+        let mut name_live = Some(220.0);
+        let mut location_live = Some(190.0);
+        let mut col_live = Some([150.0; 13]);
+        let mut col_dragged = 0b0100;
+        let mut props = PropState::default();
+        let mut auto_key = Some(1u8);
+
+        // true -> true preserves manual overrides and pending saves
+        assert!(!sync_auto_fit_transition(
+            &mut last_auto_fit, true,
+            &mut manual_name, &mut manual_loc, &mut manual_cols, &mut manual_override_loc,
+            &mut col_save_gen, &mut col_drag, &mut name_live, &mut location_live, &mut col_live, &mut col_dragged,
+            &mut props, &mut auto_key,
+        ));
+        assert!(last_auto_fit && manual_name && manual_loc && manual_cols == 0b1010 && col_save_gen == 4 && auto_key == Some(1));
+
+        // true -> false preserves manual overrides and pending saves
+        assert!(!sync_auto_fit_transition(
+            &mut last_auto_fit, false,
+            &mut manual_name, &mut manual_loc, &mut manual_cols, &mut manual_override_loc,
+            &mut col_save_gen, &mut col_drag, &mut name_live, &mut location_live, &mut col_live, &mut col_dragged,
+            &mut props, &mut auto_key,
+        ));
+        assert!(!last_auto_fit && manual_name && manual_loc && manual_cols == 0b1010 && col_save_gen == 4 && auto_key == Some(1));
+
+        // false -> true clears manual overrides, pending saves, and auto_key (even outside Details rendering)
+        assert!(sync_auto_fit_transition(
+            &mut last_auto_fit, true,
+            &mut manual_name, &mut manual_loc, &mut manual_cols, &mut manual_override_loc,
+            &mut col_save_gen, &mut col_drag, &mut name_live, &mut location_live, &mut col_live, &mut col_dragged,
+            &mut props, &mut auto_key,
+        ));
+        assert!(last_auto_fit);
+        assert!(!manual_name && !manual_loc && manual_cols == 0 && manual_override_loc.is_none());
+        assert_eq!(col_save_gen, 5);
+        assert_eq!(col_drag, None);
+        assert_eq!(name_live, None);
+        assert_eq!(location_live, None);
+        assert_eq!(col_live, None);
+        assert_eq!(col_dragged, 0);
+        assert_eq!(auto_key, None);
+    }
+}

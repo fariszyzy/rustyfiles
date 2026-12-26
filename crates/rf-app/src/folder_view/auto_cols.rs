@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use gpui::*;
 use rf_core::format;
+use rf_core::history::Location;
 use rf_ui::tokens::icon;
 
 use super::FolderView;
@@ -87,13 +88,25 @@ pub(super) struct AutoCols {
     pub w: [Option<f32>; 7],
     /// Some item of this folder has a tag: the tag column has something to show.
     pub tags_any: bool,
+    /// Measured Name column width when `columns.auto_fit` is on and `!name_column_fills`.
+    pub name: Option<f32>,
+    /// Measured Location column width when `columns.auto_fit` is on in search view.
+    pub location: Option<f32>,
 }
 
 impl AutoCols {
     /// The stored widths with every automatic column at its measured width. Pure.
-    pub(super) fn apply(&self, mut stored: [f32; 13]) -> [f32; 13] {
+    #[cfg(test)]
+    pub(super) fn apply(&self, stored: [f32; 13]) -> [f32; 13] {
+        self.apply_with_mode(stored, false, 0)
+    }
+
+    /// The stored widths with auto-measured widths applied: when `auto_fit` is on, every measurable column is fitted unless
+    /// its bit is set in `manual_mask`; when off, only columns still at their stock width are fitted (upstream behavior). Pure.
+    pub(super) fn apply_with_mode(&self, mut stored: [f32; 13], auto_fit: bool, manual_mask: u16) -> [f32; 13] {
         for ix in 0..STOCK_W.len() {
-            if let (true, Some(w)) = (automatic(ix, stored[ix]), self.w[ix]) {
+            let use_auto = if auto_fit { manual_mask & (1 << ix) == 0 } else { automatic(ix, stored[ix]) };
+            if let (true, Some(w)) = (use_auto, self.w[ix]) {
                 stored[ix] = w;
             }
         }
@@ -139,6 +152,14 @@ const DAY: i64 = 86_400_000;
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Key {
     listing: u64,
+    view_gen: u64,
+    visible_len: usize,
+    location: Location,
+    content_width: u32,
+    auto_fit: bool,
+    name_column_fills: bool,
+    show_checkboxes: bool,
+    row_h: u32,
     /// A fixed past date and a size as they are written now: they catch regional format, language and size-style changes.
     probes: [String; 2],
     /// The chosen date style: a past date reads the same in `Application` (relative) and `System` (local), so the style
@@ -183,28 +204,74 @@ impl FolderView {
         let prefs = cx.global::<crate::settings::Settings>();
         let explorer_look = prefs.windows_file_explorer_theme;
         let date_format = prefs.date_format;
+        let auto_fit = prefs.columns.auto_fit;
+        let name_column_fills = prefs.name_column_fills;
+        let show_checkboxes = prefs.show_checkboxes;
+        let size_step = prefs.size_column_unit.step();
+        let row_h = f32::from(self.row_h()).to_bits();
+        let content_width_px = f32::from(self.content_width);
+        let content_width = if auto_fit && content_width_px > 0. { content_width_px.round().to_bits() } else { 0 };
+        if self.manual_override_location.as_ref() != Some(self.location()) {
+            self.clear_manual_col_overrides();
+        }
+        self.sync_auto_fit_setting(auto_fit);
         let style = window.text_style();
         let rem = f32::from(window.rem_size());
+        let rem_bits = rem.to_bits();
         let dir = if self.is_search() { None } else { self.location().path() };
         let store = &cx.global::<crate::tags::Tags>().0;
         let tagged = folder_tagged(store, dir, self.col_prefs(cx).tags);
         let tags_sig = tagged.iter().fold(0u64, |h, t| t.tags.iter().fold(h.rotate_left(7) ^ 0x9E37, |h, id| h.wrapping_mul(31).wrapping_add(u64::from(*id))));
-        let key = Key {
-            listing: self.entries_gen,
-            probes: probes(),
-            date_format,
-            language: t!("Boyut").as_ptr() as usize,
-            explorer_look,
-            size_step: prefs.size_column_unit.step(),
-            calc_link: !self.folder_sizes_here(cx),
-            git: self.git.as_ref().map_or(0, |g| Arc::as_ptr(g) as usize),
-            font: style.font_family.clone(),
-            rem: rem.to_bits(),
-            tags: (tagged.len(), tags_sig),
-        };
-        if self.auto_key.as_ref() == Some(&key) {
+        let tags_key = (tagged.len(), tags_sig);
+        let language = t!("Boyut").as_ptr() as usize;
+        let calc_link = !self.folder_sizes_here(cx);
+        let git_ptr = self.git.as_ref().map_or(0, |g| Arc::as_ptr(g) as usize);
+        let probes_now = probes();
+        let visible_len = self.visible.len();
+        if self.auto_key.as_ref().is_some_and(|k| {
+            k.listing == self.entries_gen
+                && k.view_gen == self.view_gen
+                && k.visible_len == visible_len
+                && k.location == *self.location()
+                && k.content_width == content_width
+                && k.auto_fit == auto_fit
+                && k.name_column_fills == name_column_fills
+                && k.show_checkboxes == show_checkboxes
+                && k.row_h == row_h
+                && k.probes == probes_now
+                && k.date_format == date_format
+                && k.language == language
+                && k.explorer_look == explorer_look
+                && k.size_step == size_step
+                && k.calc_link == calc_link
+                && k.git == git_ptr
+                && k.font == style.font_family
+                && k.rem == rem_bits
+                && k.tags == tags_key
+        }) {
             return;
         }
+        let key = Key {
+            listing: self.entries_gen,
+            view_gen: self.view_gen,
+            visible_len,
+            location: self.location().clone(),
+            content_width,
+            auto_fit,
+            name_column_fills,
+            show_checkboxes,
+            row_h,
+            probes: probes_now,
+            date_format,
+            language,
+            explorer_look,
+            size_step,
+            calc_link,
+            git: git_ptr,
+            font: style.font_family.clone(),
+            rem: rem_bits,
+            tags: tags_key,
+        };
         let (sm, xs) = (px(rem * 0.875), px(rem * 0.75));
         let font = style.font();
         let ts = window.text_system();
@@ -258,6 +325,16 @@ impl FolderView {
         let tags_any = dir.is_none() || !tagged.is_empty();
 
         let fit_explorer = |width: f32, minimum: f32| if explorer_look { width.max(minimum) } else { width };
+        let auto_name = if auto_fit && !name_column_fills && content_width_px > 0. {
+            Some(self.measure_name_col(window, cx))
+        } else {
+            None
+        };
+        let auto_location = if auto_fit && self.is_search() {
+            Some(f32::from(self.measure_location_col(window)))
+        } else {
+            None
+        };
         self.auto_cols = AutoCols {
             w: [
                 Some(fit_explorer(fit(date_w, heading(t!("Değiştirme tarihi")), AIR), EXPLORER_MIN[0])),
@@ -270,6 +347,8 @@ impl FolderView {
             ],
             // (a place that is not a folder, and a search, keep the column as it was: its items are not "this folder's")
             tags_any,
+            name: auto_name,
+            location: auto_location,
         };
         self.auto_key = Some(key);
     }
@@ -284,6 +363,14 @@ mod tests {
     fn sample_key(date_format: crate::settings::DatePref) -> Key {
         Key {
             listing: 1,
+            view_gen: 0,
+            visible_len: 0,
+            location: rf_core::history::Location::Home,
+            content_width: 0,
+            auto_fit: true,
+            name_column_fills: false,
+            show_checkboxes: false,
+            row_h: 28.0f32.to_bits(),
             probes: probes(),
             date_format,
             language: 0,
@@ -332,7 +419,7 @@ mod tests {
 
     #[test]
     fn a_dragged_column_keeps_its_width_and_only_the_stock_width_is_automatic() {
-        let auto = AutoCols { w: [Some(135.), Some(135.), Some(112.), Some(98.), Some(90.), Some(110.), Some(77.)], tags_any: true };
+        let auto = AutoCols { w: [Some(135.), Some(135.), Some(112.), Some(98.), Some(90.), Some(110.), Some(77.)], tags_any: true, name: None, location: None };
         let mut stored = [150., 150., 150., 100., 130., 120., 150., 240., 130., 140., 90., 106., 90.];
         assert_eq!(auto.apply(stored), [135., 135., 112., 98., 90., 110., 77., 240., 130., 140., 90., 106., 90.], "commit, file age and duration columns keep their stored widths");
         stored[2] = 220.; // the user widened the type column
@@ -340,6 +427,21 @@ mod tests {
         assert_eq!(auto.apply(stored)[0], 135., "the others stay automatic");
         // nothing measured (no listing yet): the stored widths
         assert_eq!(AutoCols::default().apply(stored), stored);
+    }
+
+    #[test]
+    fn auto_fit_on_overrides_non_stock_widths_unless_manually_dragged() {
+        let auto = AutoCols { w: [Some(135.), Some(136.), Some(112.), Some(98.), Some(90.), Some(110.), Some(77.)], tags_any: true, name: Some(260.), location: Some(220.) };
+        let stored = [200., 210., 220., 180., 190., 170., 160., 240., 130., 140., 90., 106., 90.];
+        // auto_fit ON with no manual overrides: all 7 auto-measurable columns get measured widths even though stored values are non-stock
+        assert_eq!(auto.apply_with_mode(stored, true, 0), [135., 136., 112., 98., 90., 110., 77., 240., 130., 140., 90., 106., 90.]);
+        // auto_fit ON with column 2 (Type) manually dragged: column 2 keeps stored width while the others stay auto-fitted
+        let with_drag = auto.apply_with_mode(stored, true, 1 << 2);
+        assert_eq!(with_drag[2], 220.);
+        assert_eq!(with_drag[0], 135.);
+        assert_eq!(with_drag[6], 77.);
+        // auto_fit OFF: upstream behavior, non-stock stored widths stay untouched
+        assert_eq!(auto.apply_with_mode(stored, false, 0), stored);
     }
 
     #[test]
@@ -426,5 +528,17 @@ mod tests {
         assert_eq!(in_work[0].path, PathBuf::from("work/a.txt"));
         assert!(folder_tagged(&store, Some(Path::new("work")), false).is_empty(), "hidden tag column skips lookup");
         assert!(folder_tagged(&store, None, true).is_empty());
+    }
+
+    #[test]
+    fn different_view_gen_with_same_listing_and_visible_len_invalidates_key() {
+        let _guard = DATE_STYLE_LOCK.lock().unwrap();
+        let mut k1 = sample_key(crate::settings::DatePref::Application);
+        k1.visible_len = 5;
+        let mut k2 = k1.clone();
+        k2.view_gen = k1.view_gen + 1;
+        assert_eq!(k1.listing, k2.listing);
+        assert_eq!(k1.visible_len, k2.visible_len);
+        assert_ne!(k1, k2);
     }
 }
